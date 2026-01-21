@@ -16,6 +16,7 @@ from conan.internal.errors import ConanReferenceDoesNotExistInDB, RecipeNotFound
     PackageNotFoundException
 from conan.errors import ConanException
 from conan.internal.model.conf import ConfDefinition
+from conan.internal.model.version import Version
 from conan.api.model import RecipeReference
 from conan.internal.util.files import load, save, rmdir, copytree_compat
 
@@ -245,14 +246,28 @@ class _LocalRecipesIndexLayout:
                 if "from conans" in conanfile_content or "import conans" in conanfile_content:
                     excluded.add(r)
                     continue
+
+                skip_config_version = False
+
                 ref = RecipeReference.loads(ref)
                 try:
                     recipe = loader.load_basic(conanfile)
                     ref.user = recipe.user
                     ref.channel = recipe.channel
+
+                    # HACK: get versions from conanfile and ignore config.yml's version.
+                    if versions[v].get("get_versions_from_conanfile"):
+                        skip_config_version = True
+                        cf_versions = recipe.get_versions()
+                        for cf_ver in cf_versions:
+                            cf_ref= RecipeReference.loads(f"{r}/{cf_ver}")
+                            if cf_ref.matches(original_pattern, None):
+                                ret.append(cf_ref)
+
                 except Exception as e:
                     ConanOutput().warning(f"Couldn't load recipe {conanfile}: {e}")
-                if ref.matches(original_pattern, None):
+
+                if not skip_config_version and ref.matches(original_pattern, None):
                     # Check again the pattern with the user/channel
                     ret.append(ref)
         if excluded:
@@ -265,7 +280,16 @@ class _LocalRecipesIndexLayout:
         if data is None:
             raise RecipeNotFoundException(ref)
         versions = data["versions"]
-        if str(ref.version) not in versions:
-            raise RecipeNotFoundException(ref)
-        subfolder = versions[str(ref.version)]["folder"]
-        return os.path.join(folder, subfolder)
+
+        # HACK: allow ranges in config.yml.
+        required_version = Version(ref.version)
+        for version in versions:
+            if version.startswith("[") and version.endswith("]"):
+                is_valid_version = required_version.in_range(version[1:-1])
+            else:
+                is_valid_version = required_version == version
+
+            if is_valid_version:
+                return os.path.join(folder, versions[version]["folder"])
+
+        raise RecipeNotFoundException(ref)
